@@ -1,10 +1,13 @@
 """
 IndicatorAgent - Technical Indicators Analysis
 """
+import numpy as np
 import pandas as pd
 import ta
 from typing import Dict, Any, List
 from .base_agent import BaseAgent
+
+REGIMES = ("uptrend", "downtrend", "range")
 
 
 class IndicatorAgent(BaseAgent):
@@ -28,16 +31,21 @@ class IndicatorAgent(BaseAgent):
         self.willr_overbought = -20
         self.willr_oversold = -80
         
-    def analyze(self, data: pd.DataFrame, **kwargs) -> Dict[str, Any]:
+    def analyze(self, data: pd.DataFrame, regime: str = "range", **kwargs) -> Dict[str, Any]:
         """
         Calculate technical indicators and classify signals.
         
         Args:
             data (pd.DataFrame): Market data with OHLCV columns
+            regime (str): "uptrend", "downtrend", or "range". Default "range" keeps
+                contrarian oscillator votes. In an uptrend an overbought oscillator
+                confirms bullish; in a downtrend an oversold oscillator confirms bearish.
             
         Returns:
             Dict[str, Any]: Structured analysis with indicators and signals
         """
+        if regime not in REGIMES:
+            raise ValueError("regime must be 'uptrend', 'downtrend', or 'range'")
         if not self.validate_data(data):
             raise ValueError("Invalid data format. Required columns: Open, High, Low, Close, Volume")
         
@@ -45,7 +53,7 @@ class IndicatorAgent(BaseAgent):
         indicators = self._calculate_indicators(data)
         
         # Classify signals
-        signals = self._classify_signals(indicators)
+        signals = self._classify_signals(indicators, regime)
         
         # Generate summary
         summary = self._generate_summary(indicators, signals)
@@ -68,9 +76,11 @@ class IndicatorAgent(BaseAgent):
         
         # RSI (14-period)
         rsi = ta.momentum.RSIIndicator(data['Close'], window=14)
+        rsi_series = rsi.rsi()
         
         # MACD
         macd = ta.trend.MACD(data['Close'])
+        macd_hist = macd.macd_diff()
         
         # Rate of Change (10-period)
         roc = ta.momentum.ROCIndicator(data['Close'], window=10)
@@ -80,29 +90,70 @@ class IndicatorAgent(BaseAgent):
         
         # Williams %R
         willr = ta.momentum.WilliamsRIndicator(data['High'], data['Low'], data['Close'])
+
+        atr = ta.volatility.AverageTrueRange(
+            data['High'], data['Low'], data['Close'], window=14
+        ).average_true_range()
+        close = float(data['Close'].iloc[-1]) if len(data) else 0.0
         
         return {
-            'rsi': rsi.rsi().iloc[-1] if len(rsi.rsi()) > 0 else 50.0,
-            'macd_line': macd.macd().iloc[-1] if len(macd.macd()) > 0 else 0.0,
-            'macd_signal': macd.macd_signal().iloc[-1] if len(macd.macd_signal()) > 0 else 0.0,
-            'macd_histogram': macd.macd_diff().iloc[-1] if len(macd.macd_diff()) > 0 else 0.0,
-            'roc': roc.roc().iloc[-1] if len(roc.roc()) > 0 else 0.0,
-            'stoch_k': stoch.stoch().iloc[-1] if len(stoch.stoch()) > 0 else 50.0,
-            'stoch_d': stoch.stoch_signal().iloc[-1] if len(stoch.stoch_signal()) > 0 else 50.0,
-            'willr': willr.williams_r().iloc[-1] if len(willr.williams_r()) > 0 else -50.0
+            'rsi': self._last_finite(rsi_series, 50.0),
+            'macd_line': self._last_finite(macd.macd(), 0.0),
+            'macd_signal': self._last_finite(macd.macd_signal(), 0.0),
+            'macd_histogram': self._last_finite(macd_hist, 0.0),
+            'roc': self._last_finite(roc.roc(), 0.0),
+            'stoch_k': self._last_finite(stoch.stoch(), 50.0),
+            'stoch_d': self._last_finite(stoch.stoch_signal(), 50.0),
+            'willr': self._last_finite(willr.williams_r(), -50.0),
+            'atr_pct': self._as_fraction(self._last_raw(atr), close),
+            'rsi_slope': self._series_slope(rsi_series),
+            'macd_histogram_pct': self._as_fraction(self._last_raw(macd_hist), close),
         }
+
+    def _last_raw(self, series: pd.Series) -> float:
+        if series is None or len(series) == 0:
+            return np.nan
+        return series.iloc[-1]
+
+    def _last_finite(self, series: pd.Series, default: float) -> float:
+        value = self._last_raw(series)
+        if not np.isfinite(value):
+            return float(default)
+        return float(value)
+
+    def _as_fraction(self, value: float, price: float) -> float:
+        """Express a price-scaled indicator as a fraction of price."""
+        if not np.isfinite(value) or not np.isfinite(price) or price == 0.0:
+            return 0.0
+        fraction = float(value) / float(price)
+        return fraction if np.isfinite(fraction) else 0.0
+
+    def _series_slope(self, series: pd.Series, window: int = 5) -> float:
+        """Ordinary least-squares slope of the last `window` finite observations."""
+        if series is None or len(series) == 0:
+            return 0.0
+        values = pd.Series(series, dtype=float).replace([np.inf, -np.inf], np.nan).dropna()
+        if len(values) < 2:
+            return 0.0
+        y = values.tail(window).to_numpy(dtype=float)
+        x = np.arange(len(y), dtype=float)
+        centered = x - x.mean()
+        denom = float(np.dot(centered, centered))
+        if denom == 0.0:
+            return 0.0
+        slope = float(np.dot(centered, y - y.mean()) / denom)
+        return slope if np.isfinite(slope) else 0.0
     
-    def _classify_signals(self, indicators: Dict[str, float]) -> Dict[str, str]:
+    def _classify_signals(self, indicators: Dict[str, float], regime: str = "range") -> Dict[str, str]:
         """Classify each indicator as Bullish, Bearish, or Neutral."""
         signals = {}
         
-        # RSI classification
-        if indicators['rsi'] > self.rsi_overbought:
-            signals['rsi'] = 'Bearish'
-        elif indicators['rsi'] < self.rsi_oversold:
-            signals['rsi'] = 'Bullish'
-        else:
-            signals['rsi'] = 'Neutral'
+        # RSI classification. Range mode fades extremes; a trend confirms them.
+        signals['rsi'] = self._oscillator_signal(
+            indicators['rsi'] > self.rsi_overbought,
+            indicators['rsi'] < self.rsi_oversold,
+            regime,
+        )
         
         # MACD classification
         if indicators['macd_line'] > indicators['macd_signal']:
@@ -121,22 +172,48 @@ class IndicatorAgent(BaseAgent):
             signals['roc'] = 'Neutral'
         
         # Stochastic classification
-        if indicators['stoch_k'] > 80:
-            signals['stoch'] = 'Bearish'
-        elif indicators['stoch_k'] < 20:
-            signals['stoch'] = 'Bullish'
-        else:
-            signals['stoch'] = 'Neutral'
+        signals['stoch'] = self._oscillator_signal(
+            indicators['stoch_k'] > 80,
+            indicators['stoch_k'] < 20,
+            regime,
+        )
         
         # Williams %R classification
-        if indicators['willr'] > self.willr_overbought:
-            signals['willr'] = 'Bearish'
-        elif indicators['willr'] < self.willr_oversold:
-            signals['willr'] = 'Bullish'
-        else:
-            signals['willr'] = 'Neutral'
+        signals['willr'] = self._oscillator_signal(
+            indicators['willr'] > self.willr_overbought,
+            indicators['willr'] < self.willr_oversold,
+            regime,
+        )
         
         return signals
+
+    def _oscillator_signal(self, is_overbought: bool, is_oversold: bool, regime: str) -> str:
+        """Map an oscillator extreme to a vote.
+
+        Mid-range readings stay neutral in every regime. Range mode is contrarian.
+        An uptrend treats overbought as bullish confirmation; a downtrend treats
+        oversold as bearish confirmation. The opposite extreme keeps the contrarian
+        vote, which already agrees with that trend.
+        """
+        if regime == "range":
+            if is_overbought:
+                return "Bearish"
+            if is_oversold:
+                return "Bullish"
+            return "Neutral"
+        if regime == "uptrend":
+            if is_overbought:
+                return "Bullish"
+            if is_oversold:
+                return "Bullish"
+            return "Neutral"
+        if regime == "downtrend":
+            if is_oversold:
+                return "Bearish"
+            if is_overbought:
+                return "Bearish"
+            return "Neutral"
+        raise ValueError("regime must be 'uptrend', 'downtrend', or 'range'")
     
     def _generate_summary(self, indicators: Dict[str, float], signals: Dict[str, str]) -> str:
         """Generate a human-readable summary of the technical analysis."""
