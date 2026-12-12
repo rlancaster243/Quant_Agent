@@ -29,11 +29,15 @@ class PatternAgent(BaseAgent):
     def __init__(self, chart_dir: str = "charts"):
         super().__init__("PatternAgent")
         self.chart_dir = chart_dir
-        os.makedirs(chart_dir, exist_ok=True)
         self.chart_enhancer = ChartEnhancer()
+
+    def _ensure_chart_dir(self) -> None:
+        """Create the chart directory at render time, not during construction."""
+        os.makedirs(self.chart_dir, exist_ok=True)
         
     def analyze(self, data: pd.DataFrame, symbol: str = "UNKNOWN", 
-                indicators: Dict[str, Any] = None, **kwargs) -> Dict[str, Any]:
+                indicators: Dict[str, Any] = None, render_chart: bool = True,
+                **kwargs) -> Dict[str, Any]:
         """
         Generate candlestick chart and analyze visual patterns.
         
@@ -41,6 +45,7 @@ class PatternAgent(BaseAgent):
             data (pd.DataFrame): Market data with OHLCV columns
             symbol (str): Symbol name for chart title
             indicators (Dict): Technical indicators data for enhanced charting
+            render_chart (bool): When False, skip directory creation and PNG output.
             
         Returns:
             Dict[str, Any]: Analysis results including chart path and pattern description
@@ -55,8 +60,10 @@ class PatternAgent(BaseAgent):
         support_resistance = self._calculate_support_resistance(data)
         patterns['support_resistance'] = support_resistance
         
-        # Generate enhanced candlestick chart
-        chart_path = self._generate_enhanced_chart(data, symbol, indicators or {}, patterns)
+        if render_chart:
+            chart_path = self._generate_enhanced_chart(data, symbol, indicators or {}, patterns)
+        else:
+            chart_path = None
         
         # Generate pattern description
         pattern_description = self._generate_pattern_description(data, patterns, support_resistance)
@@ -77,6 +84,7 @@ class PatternAgent(BaseAgent):
     def _generate_enhanced_chart(self, data: pd.DataFrame, symbol: str,
                                indicators: Dict[str, Any], patterns: Dict[str, Any]) -> str:
         """Generate an enhanced candlestick chart using ChartEnhancer."""
+        self._ensure_chart_dir()
         chart_filename = f"{symbol.replace('/', '_')}_enhanced_chart.png"
         chart_path = os.path.join(self.chart_dir, chart_filename)
         
@@ -96,6 +104,7 @@ class PatternAgent(BaseAgent):
     
     def _generate_basic_candlestick_chart(self, data: pd.DataFrame, symbol: str, chart_path: str) -> str:
         """Generate a basic candlestick chart (fallback method)."""
+        self._ensure_chart_dir()
         fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(12, 10), 
                                        gridspec_kw={'height_ratios': [3, 1]})
         
@@ -190,9 +199,90 @@ class PatternAgent(BaseAgent):
         patterns = {
             'trend': self._identify_trend(data),
             'volatility': self._calculate_volatility(data),
-            'price_action': self._analyze_price_action(data)
+            'price_action': self._analyze_price_action(data),
+            'pivots': self._find_pivots(data),
+            'candlesticks': self._detect_candlesticks(data),
         }
         return patterns
+
+    def _find_pivots(self, data: pd.DataFrame, wing: int = 2) -> Dict[str, List[Dict[str, Any]]]:
+        """Swing highs and lows that are strict extrema versus `wing` bars on each side."""
+        swing_highs: List[Dict[str, Any]] = []
+        swing_lows: List[Dict[str, Any]] = []
+        if len(data) < (2 * wing + 1):
+            return {"swing_highs": swing_highs, "swing_lows": swing_lows}
+
+        highs = data["High"].to_numpy(dtype=float)
+        lows = data["Low"].to_numpy(dtype=float)
+        for i in range(wing, len(data) - wing):
+            if highs[i] > highs[i - wing:i].max() and highs[i] > highs[i + 1:i + wing + 1].max():
+                swing_highs.append({"index": data.index[i], "price": float(highs[i])})
+            if lows[i] < lows[i - wing:i].min() and lows[i] < lows[i + 1:i + wing + 1].min():
+                swing_lows.append({"index": data.index[i], "price": float(lows[i])})
+        return {"swing_highs": swing_highs, "swing_lows": swing_lows}
+
+    def _candle_geometry(self, row: pd.Series) -> Tuple[float, float, float, float]:
+        open_ = float(row["Open"])
+        high = float(row["High"])
+        low = float(row["Low"])
+        close = float(row["Close"])
+        body = abs(close - open_)
+        upper = high - max(open_, close)
+        lower = min(open_, close) - low
+        span = high - low
+        return body, upper, lower, span
+
+    def _is_doji(self, row: pd.Series, max_body_ratio: float = 0.1) -> bool:
+        body, _upper, _lower, span = self._candle_geometry(row)
+        if span <= 0 or not np.isfinite(span):
+            return False
+        return body / span <= max_body_ratio
+
+    def _is_hammer(self, row: pd.Series) -> bool:
+        body, upper, lower, span = self._candle_geometry(row)
+        if span <= 0 or body <= 0 or not np.isfinite(span):
+            return False
+        return lower >= 2.0 * body and upper <= body
+
+    def _is_bullish_engulfing(self, prev: pd.Series, curr: pd.Series) -> bool:
+        prev_open, prev_close = float(prev["Open"]), float(prev["Close"])
+        curr_open, curr_close = float(curr["Open"]), float(curr["Close"])
+        prev_bearish = prev_close < prev_open
+        curr_bullish = curr_close > curr_open
+        engulfs = curr_open <= prev_close and curr_close >= prev_open
+        return prev_bearish and curr_bullish and engulfs
+
+    def _is_bearish_engulfing(self, prev: pd.Series, curr: pd.Series) -> bool:
+        prev_open, prev_close = float(prev["Open"]), float(prev["Close"])
+        curr_open, curr_close = float(curr["Open"]), float(curr["Close"])
+        prev_bullish = prev_close > prev_open
+        curr_bearish = curr_close < curr_open
+        engulfs = curr_open >= prev_close and curr_close <= prev_open
+        return prev_bullish and curr_bearish and engulfs
+
+    def _detect_candlesticks(self, data: pd.DataFrame) -> Dict[str, List[Any]]:
+        """Engulfing, hammer, and doji hits, keyed by the bar where they complete."""
+        found: Dict[str, List[Any]] = {
+            "bullish_engulfing": [],
+            "bearish_engulfing": [],
+            "hammer": [],
+            "doji": [],
+        }
+        for i in range(len(data)):
+            row = data.iloc[i]
+            label = data.index[i]
+            if self._is_doji(row):
+                found["doji"].append(label)
+            if self._is_hammer(row):
+                found["hammer"].append(label)
+            if i == 0:
+                continue
+            prev = data.iloc[i - 1]
+            if self._is_bullish_engulfing(prev, row):
+                found["bullish_engulfing"].append(label)
+            if self._is_bearish_engulfing(prev, row):
+                found["bearish_engulfing"].append(label)
+        return found
     
     def _identify_trend(self, data: pd.DataFrame) -> str:
         """Identify the overall trend."""
@@ -213,8 +303,11 @@ class PatternAgent(BaseAgent):
     
     def _calculate_volatility(self, data: pd.DataFrame) -> float:
         """Calculate price volatility."""
-        returns = data['Close'].pct_change().dropna()
-        return returns.std() * 100  # Convert to percentage
+        returns = data['Close'].pct_change().replace([np.inf, -np.inf], np.nan).dropna()
+        if returns.empty:
+            return 0.0
+        volatility = float(returns.std() * 100)
+        return volatility if np.isfinite(volatility) else 0.0
     
     def _analyze_price_action(self, data: pd.DataFrame) -> Dict[str, Any]:
         """Analyze recent price action."""
@@ -222,7 +315,7 @@ class PatternAgent(BaseAgent):
             return {"pattern": "Insufficient data"}
         
         recent_data = data.tail(5)
-        closes = recent_data['Close'].values
+        closes = recent_data['Close'].to_numpy(dtype=float)
         
         # Simple pattern recognition
         if all(closes[i] > closes[i-1] for i in range(1, len(closes))):
@@ -235,10 +328,18 @@ class PatternAgent(BaseAgent):
             pattern = "Bearish"
         else:
             pattern = "Neutral"
+
+        base = float(closes[0])
+        if base == 0.0 or not np.isfinite(base):
+            price_change = 0.0
+        else:
+            price_change = ((float(closes[-1]) - base) / base) * 100
+            if not np.isfinite(price_change):
+                price_change = 0.0
         
         return {
             "pattern": pattern,
-            "price_change": ((closes[-1] - closes[0]) / closes[0]) * 100
+            "price_change": price_change
         }
     
     def _calculate_support_resistance(self, data: pd.DataFrame) -> Dict[str, float]:
@@ -270,11 +371,34 @@ class PatternAgent(BaseAgent):
         if support_resistance['resistance']:
             description += f"- Resistance Level: {support_resistance['resistance']:.2f}\n"
         
-        current_price = data['Close'].iloc[-1]
-        if support_resistance['support'] and support_resistance['resistance']:
-            range_position = ((current_price - support_resistance['support']) / 
-                            (support_resistance['resistance'] - support_resistance['support'])) * 100
-            description += f"- Current price is {range_position:.1f}% within the support-resistance range"
+        current_price = float(data['Close'].iloc[-1])
+        support = support_resistance.get('support')
+        resistance = support_resistance.get('resistance')
+        if support is not None and resistance is not None:
+            span = float(resistance) - float(support)
+            if span > 0 and np.isfinite(span):
+                range_position = ((current_price - float(support)) / span) * 100
+                description += f"- Current price is {range_position:.1f}% within the support-resistance range"
+            else:
+                description += "- Support and resistance are equal"
+
+        candles = patterns.get("candlesticks") or {}
+        if candles:
+            recent_index = set(data.index[-5:])
+            hits = [
+                name for name, labels in candles.items()
+                if any(label in recent_index for label in labels)
+            ]
+            description += (
+                "\n- Candlestick detections in the last 5 bars: "
+                + (", ".join(hits) if hits else "none")
+            )
+        pivots = patterns.get("pivots") or {}
+        if pivots:
+            description += (
+                f"\n- Swing highs: {len(pivots.get('swing_highs', []))}, "
+                f"swing lows: {len(pivots.get('swing_lows', []))}"
+            )
         
         return description
     
@@ -316,11 +440,21 @@ class PatternAgent(BaseAgent):
         
         # Support/resistance analysis
         sr = patterns.get('support_resistance', {})
-        if sr.get('support') and sr.get('resistance'):
-            current_price = data['Close'].iloc[-1]
-            support_dist = ((current_price - sr['support']) / sr['support']) * 100
-            resistance_dist = ((sr['resistance'] - current_price) / current_price) * 100
-            analysis += f"Current price is {support_dist:.1f}% above support and {resistance_dist:.1f}% below resistance."
+        support = sr.get('support') if isinstance(sr, dict) else None
+        resistance = sr.get('resistance') if isinstance(sr, dict) else None
+        if support is not None and resistance is not None:
+            current_price = float(data['Close'].iloc[-1])
+            span = float(resistance) - float(support)
+            if span > 0 and float(support) != 0.0 and current_price != 0.0 and np.isfinite(span):
+                support_dist = ((current_price - float(support)) / float(support)) * 100
+                resistance_dist = ((float(resistance) - current_price) / current_price) * 100
+                if np.isfinite(support_dist) and np.isfinite(resistance_dist):
+                    analysis += (
+                        f"Current price is {support_dist:.1f}% above support and "
+                        f"{resistance_dist:.1f}% below resistance."
+                    )
+            elif span == 0:
+                analysis += "Support and resistance are equal."
         
         return analysis
 

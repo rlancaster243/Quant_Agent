@@ -80,16 +80,21 @@ It reports these metrics:
 - coverage (the share of steps that are not HOLD)
 
 ```bash
-# Rule-based + naive baselines (no API key needed)
+# Rule-based + naive baselines (no API key needed).
+# The CLI enters at the next bar's open and exits at the horizon close.
 python -m evaluation.backtest --symbols AAPL MSFT SPY --period 5y --horizon 5
 
-# Full LLM pipeline (one Groq call per step; cap steps to bound cost)
+# The original close-to-close path, plus trend and regime baselines.
+python -m evaluation.backtest --symbols AAPL --deciders consensus trend regime --execution close
+
+# Full LLM pipeline (one Groq call per step; cap steps to bound cost).
+# Successful decisions are cached under evaluation/llm_cache. Errors are not cached.
 python -m evaluation.backtest --symbols SPY --deciders llm always_long --max-steps 60
 ```
 
 ### Baseline results
 
-These use daily bars, a 5-day horizon and a 60-bar warm-up, run 2026-11-25. Decision dates run from 2022-02 to 2026-11, with 238 steps per symbol. Full output is in `evaluation/results/`.
+These use the close-to-close execution path, daily bars, a 5-day horizon and a 60-bar warm-up, run 2026-11-25. They are a historical snapshot, not a result from the current next-open fill model. Decision dates run from 2022-02 to 2026-11, with 238 steps per symbol. Full output is in `evaluation/results/`.
 
 | Symbol | Decider | Trades | Hit rate (p) | Strategy return | Buy & hold | Sharpe | Max DD |
 |---|---|---|---|---|---|---|---|
@@ -109,7 +114,7 @@ These use daily bars, a 5-day horizon and a 60-bar warm-up, run 2026-11-25. Deci
 
 ## Limitations
 
-- **No transaction costs, slippage or borrow costs** are modeled. Short returns are idealized.
+- **The checked-in baseline table has no transaction costs, slippage, or borrow costs.** The backtester can now charge all three, and the CLI does not charge them unless those flags are set. Short returns in the snapshot are idealized.
 - **Daily bars only.** The paper's high-frequency setting is not reproduced.
 - **Three large-cap symbols over one ~5-year window** is a small sample, and results may not generalize.
 - **The LLM decider is non-deterministic.** Even at temperature 0.1, model changes on Groq can alter results.

@@ -15,5 +15,6 @@ venv/
 charts/
 data/
 evaluation/results/trades_*_llm.csv
+evaluation/llm_cache/
 
 .DS_Store
