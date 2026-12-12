@@ -4,6 +4,7 @@ QuantAgent Streamlit application.
 Pure helpers in this module are the offline contract for chart data, the symbol
 field, stored results, model decisions, and the historical evaluation snapshot.
 """
+import html
 import json
 import os
 import sys
@@ -241,11 +242,12 @@ def evaluation_view(path=None):
 
 def format_sentiment_color(sentiment):
     """Format sentiment with appropriate color."""
+    safe = html.escape(str(sentiment))
     if sentiment == "Bullish":
-        return f'<span class="bullish">{sentiment}</span>'
+        return f'<span class="bullish">{safe}</span>'
     if sentiment == "Bearish":
-        return f'<span class="bearish">{sentiment}</span>'
-    return f'<span class="neutral">{sentiment}</span>'
+        return f'<span class="bearish">{safe}</span>'
+    return f'<span class="neutral">{safe}</span>'
 
 
 def format_decision_color(decision):
@@ -256,7 +258,7 @@ def format_decision_color(decision):
         return '<div class="decision-short">📉 SHORT</div>'
     if decision == "HOLD":
         return '<div class="decision-hold">⏸️ HOLD</div>'
-    return f'<div class="decision-hold">{decision}</div>'
+    return '<div class="decision-hold">Unrecognized decision</div>'
 
 
 def format_unavailable_decision():
@@ -350,8 +352,11 @@ def initialize_orchestrator():
     return QuantAgentOrchestrator()
 
 
-if st is not None:
-    initialize_orchestrator = st.cache_resource(initialize_orchestrator)
+def cached_orchestrator():
+    """Cache the orchestrator only after page config, which must be the first Streamlit call."""
+    if st is None:
+        return initialize_orchestrator()
+    return st.cache_resource(initialize_orchestrator)()
 
 
 def render_evaluation_panel():
@@ -458,7 +463,7 @@ def render_analysis(result, symbol):
         chart_path = (result.get("pattern_analysis") or {}).get("chart_path")
         if chart_path and os.path.exists(chart_path):
             st.subheader("Technical Analysis Chart")
-            st.image(chart_path, caption=f"{symbol} Technical Analysis", use_column_width=True)
+            st.image(chart_path, caption=f"{symbol} Technical Analysis", use_container_width=True)
 
         st.subheader("Key Insights")
         for insight in (result.get("summary") or {}).get("key_insights") or []:
@@ -647,7 +652,7 @@ def main():
     )
 
     try:
-        orchestrator = initialize_orchestrator()
+        orchestrator = cached_orchestrator()
     except Exception as exc:
         st.error(f"Failed to initialize QuantAgent: {exc}")
         st.stop()

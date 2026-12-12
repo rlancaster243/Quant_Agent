@@ -9,6 +9,15 @@ import inspect
 import streamlit_app as app
 
 
+def test_page_config_is_the_first_streamlit_call():
+    module_source = inspect.getsource(app)
+    main_source = inspect.getsource(app.main)
+    before_main = module_source.split("def main", 1)[0]
+    assert "st.set_page_config" not in before_main
+    assert "initialize_orchestrator = st.cache_resource" not in before_main
+    assert main_source.index("set_page_config") < main_source.index("cached_orchestrator(")
+
+
 def test_chart_data_source_is_result_data():
     frame = object()
     other = object()
