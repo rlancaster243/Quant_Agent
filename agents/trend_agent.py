@@ -8,6 +8,10 @@ from scipy import stats
 from .base_agent import BaseAgent
 
 
+# Per-bar log-price slope below this is treated as flat. 1e-4 is 0.01% per bar.
+_LOG_SLOPE_THRESHOLD = 1e-4
+
+
 class TrendAgent(BaseAgent):
     """
     TrendAgent is responsible for analyzing trends and momentum across multiple timeframes.
@@ -85,17 +89,13 @@ class TrendAgent(BaseAgent):
         if len(data) < 3:
             return {"direction": "Insufficient data", "slope": 0, "r_squared": 0}
         
-        # Use closing prices for trend calculation
-        prices = data['Close'].values
-        x = np.arange(len(prices))
+        # Log-price slope is unchanged when the whole path is scaled by a constant.
+        prices = data['Close'].to_numpy(dtype=float)
+        slope, r_squared = self._scale_invariant_slope(prices)
         
-        # Linear regression to find trend
-        slope, intercept, r_value, p_value, std_err = stats.linregress(x, prices)
-        
-        # Determine trend direction
-        if slope > 0.01:
+        if slope > _LOG_SLOPE_THRESHOLD:
             direction = "Bullish"
-        elif slope < -0.01:
+        elif slope < -_LOG_SLOPE_THRESHOLD:
             direction = "Bearish"
         else:
             direction = "Neutral"
@@ -103,9 +103,34 @@ class TrendAgent(BaseAgent):
         return {
             "direction": direction,
             "slope": slope,
-            "r_squared": r_value ** 2,
-            "strength": self._classify_trend_strength(abs(slope), r_value ** 2)
+            "r_squared": r_squared,
+            "strength": self._classify_trend_strength(abs(slope), r_squared)
         }
+
+    def _scale_invariant_slope(self, prices: np.ndarray) -> Tuple[float, float]:
+        """Return (per-bar log slope, r²). Dollar slope divided by mean price is the fallback."""
+        if len(prices) < 2 or not np.all(np.isfinite(prices)):
+            return 0.0, 0.0
+
+        if np.all(prices > 0):
+            y = np.log(prices)
+        else:
+            mean_price = float(np.mean(np.abs(prices)))
+            if mean_price == 0.0 or not np.isfinite(mean_price):
+                return 0.0, 0.0
+            y = prices / mean_price
+
+        if np.allclose(y, y[0]):
+            return 0.0, 0.0
+
+        x = np.arange(len(y), dtype=float)
+        slope, _intercept, r_value, _p_value, _std_err = stats.linregress(x, y)
+        r_squared = r_value ** 2
+        if not np.isfinite(slope):
+            slope = 0.0
+        if not np.isfinite(r_squared):
+            r_squared = 0.0
+        return float(slope), float(r_squared)
     
     def _classify_trend_strength(self, slope: float, r_squared: float) -> str:
         """Classify the strength of a trend."""
@@ -217,20 +242,40 @@ class TrendAgent(BaseAgent):
         true_range = pd.concat([high_low, high_close, low_close], axis=1).max(axis=1)
         atr = true_range.rolling(window=14).mean()
         
-        # Directional movement
-        up_move = data['High'] - data['High'].shift(1)
-        down_move = data['Low'].shift(1) - data['Low']
+        # Directional movement. DM must keep the price index; a default RangeIndex
+        # does not align with ATR and the division collapses to NaN.
+        up_move = (data['High'] - data['High'].shift(1)).to_numpy(dtype=float)
+        down_move = (data['Low'].shift(1) - data['Low']).to_numpy(dtype=float)
+        plus_dm = pd.Series(
+            np.nan_to_num(
+                np.where((up_move > down_move) & (up_move > 0), up_move, 0.0),
+                nan=0.0, posinf=0.0, neginf=0.0,
+            ),
+            index=data.index,
+            dtype=float,
+        )
+        minus_dm = pd.Series(
+            np.nan_to_num(
+                np.where((down_move > up_move) & (down_move > 0), down_move, 0.0),
+                nan=0.0, posinf=0.0, neginf=0.0,
+            ),
+            index=data.index,
+            dtype=float,
+        )
         
-        plus_dm = np.where((up_move > down_move) & (up_move > 0), up_move, 0)
-        minus_dm = np.where((down_move > up_move) & (down_move > 0), down_move, 0)
-        
-        plus_di = 100 * (pd.Series(plus_dm).rolling(window=14).mean() / atr)
-        minus_di = 100 * (pd.Series(minus_dm).rolling(window=14).mean() / atr)
-        
-        dx = 100 * abs(plus_di - minus_di) / (plus_di + minus_di)
+        atr_safe = atr.where(atr > 0)
+        plus_di = 100 * (plus_dm.rolling(window=14).mean() / atr_safe)
+        minus_di = 100 * (minus_dm.rolling(window=14).mean() / atr_safe)
+        di_sum = plus_di + minus_di
+        dx = 100 * (plus_di - minus_di).abs() / di_sum.where(di_sum > 0)
+        dx = dx.replace([np.inf, -np.inf], np.nan)
         adx = dx.rolling(window=14).mean()
         
-        current_adx = adx.iloc[-1] if not adx.empty else 0
+        current_adx = adx.iloc[-1] if not adx.empty else 0.0
+        if not np.isfinite(current_adx):
+            current_adx = 0.0
+        else:
+            current_adx = float(current_adx)
         
         if current_adx > 50:
             classification = "Very Strong"
@@ -248,30 +293,28 @@ class TrendAgent(BaseAgent):
     
     def _analyze_breakouts(self, data: pd.DataFrame) -> Dict[str, Any]:
         """Analyze potential breakouts from support/resistance levels."""
-        if len(data) < 20:
+        # Need the current bar plus the 20 bars before it. Including the current
+        # bar makes its own high/low the range, so a close can never break out.
+        if len(data) < 21:
             return {"status": "Insufficient data"}
         
-        # Calculate recent support and resistance
-        recent_data = data.tail(20)
-        support = recent_data['Low'].min()
-        resistance = recent_data['High'].max()
-        current_price = data['Close'].iloc[-1]
+        prior = data.iloc[-21:-1]
+        support = float(prior['Low'].min())
+        resistance = float(prior['High'].max())
+        current_price = float(data['Close'].iloc[-1])
         
-        # Check for breakouts
         breakout_status = "None"
-        if current_price > resistance * 1.001:  # 0.1% buffer
+        if np.isfinite(resistance) and current_price > resistance:
             breakout_status = "Resistance Breakout"
-        elif current_price < support * 0.999:  # 0.1% buffer
+        elif np.isfinite(support) and current_price < support:
             breakout_status = "Support Breakdown"
         
-        # Calculate breakout strength
-        if breakout_status != "None":
-            if breakout_status == "Resistance Breakout":
-                strength = ((current_price - resistance) / resistance) * 100
-            else:
-                strength = ((support - current_price) / support) * 100
+        if breakout_status == "Resistance Breakout":
+            strength = self._finite_percent(current_price - resistance, resistance)
+        elif breakout_status == "Support Breakdown":
+            strength = self._finite_percent(support - current_price, support)
         else:
-            strength = 0
+            strength = 0.0
         
         return {
             "status": breakout_status,
@@ -280,6 +323,13 @@ class TrendAgent(BaseAgent):
             "resistance_level": resistance,
             "current_price": current_price
         }
+
+    def _finite_percent(self, distance: float, level: float) -> float:
+        """Percent move versus a level. Zero when the level cannot be a divisor."""
+        if not np.isfinite(distance) or not np.isfinite(level) or level == 0.0:
+            return 0.0
+        strength = (distance / level) * 100.0
+        return float(strength) if np.isfinite(strength) else 0.0
     
     def _generate_trend_summary(self, trend_analysis: Dict, momentum_analysis: Dict,
                                trend_strength: Dict, breakout_analysis: Dict) -> str:
@@ -359,14 +409,25 @@ class TrendAgent(BaseAgent):
         else:  # All different
             confidence_factors.append(0.0)
         
-        # Trend strength
-        strength_score = trend_strength['score'] / 100  # Normalize to 0-1
+        # Trend strength. ADX warmup and zero-range bars must not leak NaN/Inf.
+        strength = trend_strength['score']
+        if not np.isfinite(strength):
+            strength = 0.0
+        strength_score = min(1.0, max(0.0, float(strength) / 100.0))
         confidence_factors.append(strength_score * 0.3)
         
         # Momentum consistency
         momentum = momentum_analysis['price_momentum']
-        momentum_consistency = 1 - (abs(momentum['1_period'] - momentum['5_period']) / 10)
-        confidence_factors.append(max(0, momentum_consistency) * 0.3)
+        period_1 = momentum['1_period']
+        period_5 = momentum['5_period']
+        if np.isfinite(period_1) and np.isfinite(period_5):
+            momentum_consistency = 1 - (abs(period_1 - period_5) / 10)
+        else:
+            momentum_consistency = 0.0
+        confidence_factors.append(max(0.0, momentum_consistency) * 0.3)
         
-        return min(1.0, sum(confidence_factors))
+        total = float(sum(confidence_factors))
+        if not np.isfinite(total):
+            return 0.0
+        return float(min(1.0, max(0.0, total)))
 
