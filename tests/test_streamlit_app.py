@@ -18,6 +18,11 @@ def test_page_config_is_the_first_streamlit_call():
     assert main_source.index("set_page_config") < main_source.index("cached_orchestrator(")
 
 
+def test_image_width_kwargs_follow_the_installed_signature():
+    assert app.image_width_kwargs(["use_container_width", "use_column_width"]) == {"use_container_width": True}
+    assert app.image_width_kwargs(["use_column_width"]) == {"use_column_width": True}
+
+
 def test_chart_data_source_is_result_data():
     frame = object()
     other = object()

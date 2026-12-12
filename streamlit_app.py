@@ -5,6 +5,7 @@ Pure helpers in this module are the offline contract for chart data, the symbol
 field, stored results, model decisions, and the historical evaluation snapshot.
 """
 import html
+import inspect
 import json
 import os
 import sys
@@ -261,6 +262,13 @@ def format_decision_color(decision):
     return '<div class="decision-hold">Unrecognized decision</div>'
 
 
+def image_width_kwargs(parameter_names):
+    """Pick the width argument supported by the installed Streamlit image widget."""
+    if "use_container_width" in parameter_names:
+        return {"use_container_width": True}
+    return {"use_column_width": True}
+
+
 def format_unavailable_decision():
     """Label a non-ok decision so HOLD is not shown as a recommendation."""
     return '<div class="decision-unavailable">Model decision unavailable</div>'
@@ -463,7 +471,11 @@ def render_analysis(result, symbol):
         chart_path = (result.get("pattern_analysis") or {}).get("chart_path")
         if chart_path and os.path.exists(chart_path):
             st.subheader("Technical Analysis Chart")
-            st.image(chart_path, caption=f"{symbol} Technical Analysis", use_container_width=True)
+            st.image(
+                chart_path,
+                caption=f"{symbol} Technical Analysis",
+                **image_width_kwargs(inspect.signature(st.image).parameters),
+            )
 
         st.subheader("Key Insights")
         for insight in (result.get("summary") or {}).get("key_insights") or []:
