@@ -4,7 +4,6 @@ DecisionAgent - Final Trading Decision Synthesis using Groq LLM
 import json
 import math
 import os
-import re
 from typing import Any, Dict, Optional, Tuple
 from groq import Groq
 from .base_agent import BaseAgent
@@ -59,6 +58,14 @@ def _filter_price_levels(
         _price_on_side(stop, price, want_below=long_side),
         _price_on_side(target, price, want_below=not long_side),
     )
+
+
+def _format_confidence(value: Any) -> str:
+    """Format a confidence figure. Non-numeric values must not abort the prompt."""
+    number = _as_finite(value)
+    if number is None:
+        return "n/a"
+    return f"{number:.2f}"
 
 
 def _market_context_lines(
@@ -217,7 +224,7 @@ Visual Summary: {pattern_analysis.get('visual_summary', 'No visual summary')}
 {trend_analysis.get('summary', 'No trend analysis available')}
 
 Overall Direction: {trend_analysis.get('direction', 'Unknown')}
-Confidence: {trend_analysis.get('confidence', 0):.2f}
+Confidence: {_format_confidence(trend_analysis.get('confidence', 0))}
 
 {context_block}=== DECISION REQUIREMENTS ===
 Based on the above analysis, provide a trading decision following these guidelines:
@@ -276,7 +283,7 @@ Ensure the JSON is valid and complete."""
             return json.dumps({
                 "decision": "HOLD",
                 "confidence": 0.0,
-                "justification": f"LLM API error: {str(e)}",
+                "justification": "LLM API error. The model did not return a decision.",
                 "risk_level": "HIGH",
                 "key_factors": ["API_ERROR"],
                 "stop_loss_suggestion": 0,
@@ -287,12 +294,12 @@ Ensure the JSON is valid and complete."""
         """Parse and validate the LLM response."""
         text = response if isinstance(response, str) else ""
         try:
-            # Models often wrap JSON in markdown fences or add prose around it;
-            # extract the outermost {...} block instead of assuming a clean payload.
-            match = re.search(r"\{.*\}", text, re.DOTALL)
-            if not match:
+            # Models often wrap JSON in markdown fences or add prose around it.
+            # Decode the first object so a later brace in that prose is not swallowed.
+            start = text.find("{")
+            if start < 0:
                 raise ValueError("No JSON object found in response")
-            decision_data = json.loads(match.group(0))
+            decision_data, _end = json.JSONDecoder().raw_decode(text[start:])
             if not isinstance(decision_data, dict):
                 raise ValueError("Response JSON is not an object")
             

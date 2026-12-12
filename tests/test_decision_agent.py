@@ -146,6 +146,32 @@ def test_json_mode_temperature_and_max_tokens_are_sent(groq):
     assert sent["response_format"] == {"type": "json_object"}
 
 
+def test_json_with_trailing_prose_and_extra_brace_still_parses(groq):
+    groq.chat.completions.create.return_value = _reply(
+        _decision() + "\nNotes: see {appendix}."
+    )
+    result = make_agent().analyze(**INPUTS)
+    assert result["status"] == "ok"
+    assert result["decision"] == "LONG"
+
+
+def test_api_error_does_not_echo_the_exception(groq):
+    groq.chat.completions.create.side_effect = RuntimeError("rate limited token=secret")
+    result = make_agent().analyze(**INPUTS)
+    assert result["status"] == "api_error"
+    assert "secret" not in result["justification"]
+    assert "rate limited" not in result["justification"]
+
+
+def test_non_numeric_trend_confidence_does_not_abort(groq):
+    groq.chat.completions.create.return_value = _reply(_decision())
+    inputs = dict(INPUTS)
+    inputs["trend_analysis"] = dict(INPUTS["trend_analysis"], confidence=None)
+    result = make_agent().analyze(**inputs)
+    assert result["status"] == "ok"
+    assert "Confidence: n/a" in _prompt_of(groq)
+
+
 def test_status_ok_parse_error_and_api_error(groq):
     groq.chat.completions.create.return_value = _reply(_decision())
     ok = make_agent().analyze(**INPUTS)
