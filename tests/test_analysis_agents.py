@@ -274,6 +274,20 @@ def test_candlestick_and_pivot_detections_positive():
     assert found["candlesticks"]["bullish_engulfing"]
 
 
+def test_pattern_description_mentions_only_recent_candles():
+    open_, high, low, close = _steady_rise(30)
+    open_[0], close[0], high[0], low[0] = 100.0, 100.0, 110.0, 90.0
+    open_[28], close[28], high[28], low[28] = 130.0, 131.0, 131.2, 120.0
+    result = PatternAgent(chart_dir="unused-charts").analyze(
+        _frame(open_, high, low, close), render_chart=False
+    )
+    description = result["pattern_description"]
+    assert "last 5 bars" in description
+    assert "hammer" in description
+    assert "doji" not in description
+    assert result["patterns"]["candlesticks"]["doji"]
+
+
 def test_candlestick_and_pivot_detections_negative():
     open_, high, low, close = _steady_rise()
     found = PatternAgent(chart_dir="unused-charts").analyze(

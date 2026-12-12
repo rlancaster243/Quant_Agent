@@ -384,8 +384,15 @@ class PatternAgent(BaseAgent):
 
         candles = patterns.get("candlesticks") or {}
         if candles:
-            hits = [name for name, labels in candles.items() if labels]
-            description += "\n- Candlestick detections: " + (", ".join(hits) if hits else "none")
+            recent_index = set(data.index[-5:])
+            hits = [
+                name for name, labels in candles.items()
+                if any(label in recent_index for label in labels)
+            ]
+            description += (
+                "\n- Candlestick detections in the last 5 bars: "
+                + (", ".join(hits) if hits else "none")
+            )
         pivots = patterns.get("pivots") or {}
         if pivots:
             description += (
